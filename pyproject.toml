@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "garmin-analytic"
+version = "0.1.0"
+description = "Local Garmin Connect Personal API sync and analytics toolkit"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "garmin-connect-personal-api-python",
+    "python-dotenv",
+    "pandas",
+    "matplotlib",
+    "garmin-fit-sdk",
+    "rich",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[project.scripts]
+garmin-analytic = "garmin_analytic.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/garmin_analytic"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
