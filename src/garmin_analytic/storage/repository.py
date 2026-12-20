@@ -194,12 +194,11 @@ class GarminRepository:
         if not row_list:
             return 0
 
-        # Validate every key across all rows before interpolating identifiers.
-        columns = list(row_list[0].keys())
-        for row in row_list:
-            for key in row:
-                if key not in allowed_cols:
-                    raise ValueError(f"Disallowed column '{key}' for table '{table}'")
+        # Validate every key across all rows and preserve the union of columns.
+        columns = list(dict.fromkeys(key for row in row_list for key in row))
+        for key in columns:
+            if key not in allowed_cols:
+                raise ValueError(f"Disallowed column '{key}' for table '{table}'")
         if "updated_at" not in columns:
             columns.append("updated_at")
 
@@ -208,12 +207,14 @@ class GarminRepository:
         update_cols = [c for c in columns if c not in preserve_set]
         placeholders = ", ".join("?" for _ in columns)
         col_sql = ", ".join(columns)
-        update_sql = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
 
-        sql = (
-            f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders}) "
-            f"ON CONFLICT({pk_col}) DO UPDATE SET {update_sql}"
-        )
+        if update_cols:
+            update_sql = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+            conflict_sql = f"ON CONFLICT({pk_col}) DO UPDATE SET {update_sql}"
+        else:
+            conflict_sql = f"ON CONFLICT({pk_col}) DO NOTHING"
+
+        sql = f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders}) {conflict_sql}"
         values = [
             tuple(row.get(c, now if c == "updated_at" else None) for c in columns)
             for row in row_list
@@ -239,6 +240,8 @@ class GarminRepository:
         retry_failed: bool = False,
         limit: int | None = None,
     ) -> list[ActivityFitCandidate]:
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be >= 0")
         statuses = ("pending", "failed") if retry_failed else ("pending",)
         placeholders = ", ".join("?" for _ in statuses)
         sql = (

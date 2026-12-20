@@ -120,3 +120,20 @@ def test_sync_fit_statuses_and_retry_failed(tmp_path: Path) -> None:
             "unavailable",
             "downloaded",
         ]
+
+
+def test_extract_rejects_member_count_and_disallowed_suffix(tmp_path: Path) -> None:
+    from garmin_analytic.ingest.fit import MAX_ZIP_MEMBERS, read_fit_dataframes
+
+    fit_bytes = b"\x0e\x10\x00\x00\x00\x00\x00\x00.FITpayload"
+    too_many = {f"m{i}.fit": fit_bytes for i in range(MAX_ZIP_MEMBERS + 1)}
+    with pytest.raises(FitExtractionError, match="too many entries"):
+        extract_activity_file(_make_zip(too_many), 10, tmp_path / "fit")
+
+    with pytest.raises(FitExtractionError, match="Disallowed file extension"):
+        extract_activity_file(_make_zip({"run.exe": b"MZ"}), 11, tmp_path / "fit")
+
+    bad_fit = tmp_path / "bad.fit"
+    bad_fit.write_bytes(b"not a real fit")
+    with pytest.raises(FitExtractionError, match="Failed to decode"):
+        read_fit_dataframes(bad_fit)

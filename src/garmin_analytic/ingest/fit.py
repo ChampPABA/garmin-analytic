@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 import pandas as pd
@@ -16,6 +17,8 @@ from ..errors import FitExtractionError
 
 SEMICIRCLES_TO_DEGREES = 180.0 / (2**31)
 DEFAULT_MAX_FIT_BYTES = 100 * 1024 * 1024  # 100 MiB uncompressed cap
+MAX_ZIP_MEMBERS = 16
+ALLOWED_ACTIVITY_SUFFIXES = frozenset({".fit", ".gpx", ".tcx"})
 READ_CHUNK_BYTES = 64 * 1024
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -96,7 +99,13 @@ def extract_activity_file(
     if zipfile.is_zipfile(io.BytesIO(raw_bytes)):
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
-                members = [info for info in archive.infolist() if not info.is_dir()]
+                all_entries = archive.infolist()
+                if len(all_entries) > MAX_ZIP_MEMBERS:
+                    raise FitExtractionError(
+                        f"Activity {activity_id} ZIP archive has too many entries "
+                        f"({len(all_entries)} > {MAX_ZIP_MEMBERS})."
+                    )
+                members = [info for info in all_entries if not info.is_dir()]
                 if not members:
                     raise FitExtractionError(
                         f"Activity ZIP archive is empty for activity {activity_id}"
@@ -105,7 +114,11 @@ def extract_activity_file(
                 validated = [(info, _validate_member_path(info.filename)) for info in members]
                 fit_candidates = [pair for pair in validated if pair[1].suffix.lower() == ".fit"]
                 chosen_info, chosen_path = fit_candidates[0] if fit_candidates else validated[0]
-                suffix = chosen_path.suffix.lower() or ".fit"
+                suffix = chosen_path.suffix.lower()
+                if suffix not in ALLOWED_ACTIVITY_SUFFIXES:
+                    raise FitExtractionError(
+                        f"Disallowed file extension {suffix!r} in activity {activity_id} archive."
+                    )
                 payload = _read_member_bounded(
                     archive,
                     chosen_info,
@@ -114,8 +127,16 @@ def extract_activity_file(
                 )
                 destination = fit_dir / f"{activity_id}{suffix}"
                 return _atomic_write_bytes(destination, payload)
-        except zipfile.BadZipFile as exc:
-            raise FitExtractionError(f"Corrupt ZIP archive for activity {activity_id}") from exc
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+            RuntimeError,
+            NotImplementedError,
+        ) as exc:
+            raise FitExtractionError(
+                f"Failed to extract ZIP archive for activity {activity_id}: {type(exc).__name__}"
+            ) from exc
 
     if _is_raw_fit(raw_bytes):
         if len(raw_bytes) > max_uncompressed_bytes:

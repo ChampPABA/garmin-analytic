@@ -17,7 +17,7 @@ from garmin_personal_api import (
 )
 from garmin_personal_api.errors import GarminPersonalApiError, HttpError
 
-from ..errors import AuthError, GarminHttpError
+from ..errors import AuthError, FitExtractionError, GarminHttpError
 from .protocol import JsonValue
 
 logger = logging.getLogger(__name__)
@@ -54,10 +54,10 @@ class ResilientGarminClient:
     ) -> None:
         try:
             self._api_key = resolve_api_key(api_key)
-        except GarminPersonalApiError as exc:
+        except GarminPersonalApiError:
             raise AuthError(
                 "Missing or invalid Garmin Personal API key. Set GARMIN_PERSONAL_API_KEY in .env."
-            ) from exc
+            ) from None
 
         self._request_delay_sec = max(0.0, request_delay_sec)
         self._max_attempts = max(1, max_attempts)
@@ -73,7 +73,12 @@ class ResilientGarminClient:
         self._owns_client = api_client is None
 
         if api_client is None:
-            token = self._obtain_token(force_refresh=False)
+            try:
+                token = self._obtain_token(force_refresh=False)
+            except Exception:
+                if self._owns_authenticator:
+                    self._authenticator.close()
+                raise
             self._client = GarminPersonalApiClient(token)
         else:
             self._client = api_client
@@ -85,9 +90,13 @@ class ResilientGarminClient:
         try:
             token = self._authenticator.obtain_token(self._api_key, force_refresh=force_refresh)
         except HttpError as exc:
-            raise AuthError(f"Garmin token exchange failed (HTTP {exc.status_code}).") from exc
-        except GarminPersonalApiError as exc:
-            raise AuthError("Garmin token exchange failed.") from exc
+            raise AuthError(f"Garmin token exchange failed (HTTP {exc.status_code}).") from None
+        except GarminPersonalApiError:
+            raise AuthError("Garmin token exchange failed.") from None
+        except requests.RequestException as exc:
+            raise AuthError(
+                f"Garmin token exchange network error ({type(exc).__name__})."
+            ) from None
         self._bearer_token = token.access_token
         return token.access_token
 
@@ -254,4 +263,4 @@ class ResilientGarminClient:
         except GarminPersonalApiError as exc:
             if "empty" in str(exc).lower():
                 return b""
-            raise
+            raise FitExtractionError(f"Activity {activity_id} download rejected by SDK.") from None

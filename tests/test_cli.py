@@ -111,3 +111,20 @@ def test_cli_subcommands_validation_and_interrupt(
         == 130
     )
     assert "Interrupted" in console.export_text()
+
+    # Negative --limit-fit and zero --recent-days return exit code 2
+    assert main(["sync", "--limit-fit", "-1"], settings=cfg, console=console) == 2
+    assert main(["sync", "--recent-days", "0"], settings=cfg, console=console) == 2
+
+    # AuthError and GarminHttpError return exit code 1 cleanly
+    from garmin_analytic.errors import AuthError, GarminHttpError
+
+    def _auth_fail(_s: Settings):
+        raise AuthError("bad key")
+
+    assert main(["probe"], settings=cfg, client_factory=_auth_fail, console=console) == 1
+
+    def _http_fail(_s: Settings):
+        raise GarminHttpError(status_code=503, method="GET", url="https://example.test/api")
+
+    assert main(["probe"], settings=cfg, client_factory=_http_fail, console=console) == 1

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
+import requests
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -23,7 +24,7 @@ from ..config import Settings
 from ..errors import FitExtractionError, GarminHttpError
 from ..storage.normalizers import normalize_and_upsert, normalize_daily_summaries
 from ..storage.repository import ActivityFitCandidate, GarminRepository, utc_now_iso
-from .chunking import HEALTH_ENDPOINTS, iter_date_chunks
+from .chunking import HEALTH_ENDPOINT_SPECS, HEALTH_ENDPOINTS, iter_date_chunks
 from .fit import extract_activity_file
 
 logger = logging.getLogger(__name__)
@@ -265,14 +266,16 @@ class IngestionPipeline:
         endpoints: tuple[str, ...] | None = None,
     ) -> dict[str, int]:
         """Sync health endpoints in resumable inclusive chunks, committing per chunk."""
-        selected = list(endpoints or HEALTH_ENDPOINTS)
-        chunks = iter_date_chunks(start_date, end_date, chunk_days=self._settings.chunk_days)
+        selected = list(HEALTH_ENDPOINTS if endpoints is None else endpoints)
+        spec_max_days = {spec.name: spec.max_days for spec in HEALTH_ENDPOINT_SPECS}
         refresh_cutoff = end_date - timedelta(days=self._settings.recent_refresh_days)
         totals: dict[str, int] = {ep: 0 for ep in selected}
 
         completed_by_ep = {ep: self._repo.get_completed_chunks(ep) for ep in selected}
         work_items: list[tuple[str, date, date]] = []
         for ep in selected:
+            ep_chunk_days = min(self._settings.chunk_days, spec_max_days.get(ep, 28))
+            chunks = iter_date_chunks(start_date, end_date, chunk_days=ep_chunk_days)
             done = completed_by_ep[ep]
             for c_start, c_end in chunks:
                 key = (c_start.isoformat(), c_end.isoformat())
@@ -304,6 +307,17 @@ class IngestionPipeline:
                 self._repo.record_chunk(ep, s_iso, e_iso, status, error=f"HTTP {exc.status_code}")
                 self._repo.commit()
                 logger.warning("Chunk %s %s..%s failed: HTTP %s", ep, s_iso, e_iso, exc.status_code)
+                return 0
+            except requests.RequestException as exc:
+                self._repo.record_chunk(ep, s_iso, e_iso, "error", error=type(exc).__name__)
+                self._repo.commit()
+                logger.warning(
+                    "Chunk %s %s..%s failed: %s",
+                    ep,
+                    s_iso,
+                    e_iso,
+                    type(exc).__name__,
+                )
                 return 0
 
         if self._console is None:
@@ -393,8 +407,8 @@ class IngestionPipeline:
                     self._repo.update_activity_fit_status(activity_id, "failed")
                     failed += 1
                 self._repo.commit()
-            except FitExtractionError as exc:
-                logger.warning("FIT extract failed for %s: %s", activity_id, exc)
+            except (FitExtractionError, requests.RequestException) as exc:
+                logger.warning("FIT extract/network failed for %s: %s", activity_id, exc)
                 self._repo.update_activity_fit_status(activity_id, "failed")
                 failed += 1
                 self._repo.commit()

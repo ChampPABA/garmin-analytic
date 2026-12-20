@@ -164,3 +164,61 @@ def test_settings_validation(tmp_path: Path) -> None:
             reports_dir=reports_dir,
             recent_refresh_days=-1,
         )
+
+
+def test_token_exchange_error_has_no_secret_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+    from garmin_personal_api.errors import GarminPersonalApiError
+
+    secret_key = "TOP_SECRET_API_KEY"
+    auth = MagicMock()
+    auth.obtain_token.side_effect = _sdk_http_error(403, text=f"denied {secret_key}")
+
+    with pytest.raises(AuthError) as exc_info:
+        ResilientGarminClient(api_key=secret_key, authenticator=auth)
+
+    assert secret_key not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    # Caller-owned authenticator must not be closed by ResilientGarminClient
+    auth.close.assert_not_called()
+
+    # Internally created authenticator must be closed on init failure
+    owned_auth = MagicMock()
+    owned_auth.obtain_token.side_effect = _sdk_http_error(403, text=f"denied {secret_key}")
+    monkeypatch.setattr(
+        "garmin_analytic.clients.garmin.PersonalApiAuthenticator",
+        lambda: owned_auth,
+    )
+    with pytest.raises(AuthError):
+        ResilientGarminClient(api_key=secret_key)
+    owned_auth.close.assert_called_once()
+
+    # RequestException during call retries and redacts secrets in GarminHttpError
+    auth2 = MagicMock()
+    api2 = MagicMock()
+    api2.download_activity.side_effect = GarminPersonalApiError(
+        "The original activity file response was empty"
+    )
+    client = ResilientGarminClient(
+        api_key=secret_key,
+        request_delay_sec=0.0,
+        max_attempts=2,
+        authenticator=auth2,
+        api_client=api2,
+        sleep_fn=lambda _: None,
+    )
+    assert client.download_activity(123) == b""
+
+    api2.get_daily_steps.side_effect = _sdk_http_error(400, text=f"bad {secret_key}")
+    with pytest.raises(GarminHttpError) as http_exc:
+        client.get_daily_steps("2026-01-01", "2026-01-01")
+    assert secret_key not in str(http_exc.value)
+    assert "[REDACTED]" in str(http_exc.value)
+
+    api2.get_daily_steps.side_effect = [
+        requests.ConnectionError("boom"),
+        [{"calendarDate": "2026-01-01", "totalSteps": 100}],
+    ]
+    assert client.get_daily_steps("2026-01-01", "2026-01-01") == [
+        {"calendarDate": "2026-01-01", "totalSteps": 100}
+    ]

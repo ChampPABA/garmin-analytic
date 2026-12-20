@@ -117,3 +117,53 @@ def test_rebuild_reconstructs_normalized_tables(
         assert counts["daily_steps"] == 1
         df = repo.read_table_df("daily_steps")
         assert int(df.iloc[0]["total_steps"]) == 9500
+
+
+def test_storage_edge_cases_and_future_schema_version(tmp_path: Path) -> None:
+    from garmin_analytic.errors import StorageError
+    from garmin_analytic.storage.normalizers import normalize_daily_sleep
+
+    # Single-day dict wrapper for dailySleepDTO is preserved
+    sleep_rows = normalize_daily_sleep(
+        {"dailySleepDTO": {"calendarDate": "2026-12-01", "sleepTimeSeconds": 25000}}
+    )
+    assert len(sleep_rows) == 1
+    assert sleep_rows[0]["sleep_seconds"] == 25000
+
+    # Future schema version fails closed with StorageError
+    future_db = tmp_path / "future.db"
+    raw_conn = sqlite3.connect(future_db)
+    raw_conn.execute("PRAGMA user_version = 99")
+    raw_conn.commit()
+    raw_conn.close()
+    with GarminRepository(future_db) as repo, pytest.raises(StorageError, match="newer"):
+        repo.init_schema()
+
+    # Heterogeneous rows preserve union of columns; pk-only preserve_cols uses DO NOTHING
+    with GarminRepository(tmp_path / "edge.db") as repo:
+        repo.init_schema()
+        repo.upsert_rows(
+            "daily_steps",
+            "calendar_date",
+            [
+                {"calendar_date": "2026-12-01", "total_steps": 1000, "raw_json": "{}"},
+                {
+                    "calendar_date": "2026-12-02",
+                    "total_steps": 2000,
+                    "step_goal": 9000,
+                    "raw_json": "{}",
+                },
+            ],
+        )
+        repo.upsert_rows(
+            "daily_steps",
+            "calendar_date",
+            [{"calendar_date": "2026-12-01", "raw_json": "{}"}],
+            preserve_cols=("raw_json", "updated_at"),
+        )
+        repo.commit()
+        df = repo.read_table_df("daily_steps")
+        assert int(df.loc[df["calendar_date"] == "2026-12-02", "step_goal"].iloc[0]) == 9000
+
+        with pytest.raises(ValueError, match="limit"):
+            repo.get_activities_for_fit(limit=-1)

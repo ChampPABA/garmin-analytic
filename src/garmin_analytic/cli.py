@@ -15,7 +15,7 @@ from rich.table import Table
 from .analytics import generate_overview_charts, print_summary
 from .clients import GarminApiProtocol, ResilientGarminClient
 from .config import Settings, load_settings
-from .errors import AuthError
+from .errors import AuthError, GarminAnalyticError
 from .ingest import IngestionPipeline, SyncOptions
 from .storage import GarminRepository, rebuild_all_normalized
 
@@ -154,6 +154,12 @@ def _cmd_sync(
     if args.start_date is not None and args.start_date > end_date:
         console.print("[red]Error: --start-date cannot be after --end-date.[/red]")
         return 2
+    if args.limit_fit is not None and args.limit_fit < 0:
+        console.print("[red]Error: --limit-fit must be >= 0.[/red]")
+        return 2
+    if args.recent_days is not None and args.recent_days < 1:
+        console.print("[red]Error: --recent-days must be >= 1.[/red]")
+        return 2
 
     settings.ensure_dirs()
     options = SyncOptions(
@@ -241,6 +247,9 @@ def main(
                 return _cmd_summary(args, active_settings, active_console)
     except AuthError as exc:
         active_console.print(f"[red]Authentication error: {exc}[/red]")
+        return 1
+    except GarminAnalyticError as exc:
+        active_console.print(f"[red]Error: {exc}[/red]")
         return 1
     except ValueError as exc:
         active_console.print(f"[red]Invalid input: {exc}[/red]")

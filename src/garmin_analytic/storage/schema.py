@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from ..errors import StorageError
+
 CURRENT_SCHEMA_VERSION = 1
 
 SCHEMA_V1_SQL = """
@@ -380,6 +382,12 @@ def migrate_schema(conn: sqlite3.Connection) -> int:
     """Apply idempotent schema migrations and return the active user_version."""
     version_row = conn.execute("PRAGMA user_version").fetchone()
     current_version = int(version_row[0]) if version_row is not None else 0
+
+    if current_version > CURRENT_SCHEMA_VERSION:
+        raise StorageError(
+            f"Database schema version {current_version} is newer than supported "
+            f"version {CURRENT_SCHEMA_VERSION}."
+        )
 
     if current_version < 1:
         conn.executescript(SCHEMA_V1_SQL)

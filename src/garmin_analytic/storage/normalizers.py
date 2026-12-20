@@ -116,7 +116,10 @@ def normalize_daily_stress(payload: Any) -> list[RowDict]:
 
 
 def normalize_daily_sleep(payload: Any) -> list[RowDict]:
-    items = _as_list(payload, "dailySleepDTO", "data")
+    if isinstance(payload, dict) and isinstance(payload.get("dailySleepDTO"), dict):
+        items = [payload]
+    else:
+        items = _as_list(payload, "dailySleepDTO", "data")
     rows: list[RowDict] = []
     for item in items:
         raw_dto = item.get("dailySleepDTO")

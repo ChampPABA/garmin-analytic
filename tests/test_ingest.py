@@ -182,3 +182,41 @@ def test_keyboard_interrupt_preserves_committed_chunks(tmp_path: Path) -> None:
         df = repo.read_table_df("daily_steps")
         assert len(df) == 1
         assert int(df.iloc[0]["total_steps"]) == 7777
+
+
+def test_empty_endpoints_profile_discover_and_network_error(tmp_path: Path) -> None:
+    import requests
+
+    cfg = _settings(tmp_path)
+
+    def _net_fail(_s: str | date, _e: str | date) -> Any:
+        raise requests.ConnectionError("offline")
+
+    def _summary(s: str | date, _e: str | date) -> dict[str, Any]:
+        return {
+            "data": [
+                {"calendarDate": str(s), "movement": {"steps": {"value": 5000}}},
+            ]
+        }
+
+    client = FakeGarminClient(daily_steps_fn=_net_fail, daily_summaries_fn=_summary)
+    with GarminRepository(cfg.db_path) as repo:
+        repo.init_schema()
+        pipeline = IngestionPipeline(client, repo, cfg)
+
+        # Explicit empty tuple syncs zero endpoints
+        assert pipeline.sync_health(date(2026, 12, 1), date(2026, 12, 2), endpoints=()) == {}
+        pipeline.sync_profile()
+
+        # RequestException records chunk error instead of aborting
+        pipeline.sync_health(
+            date(2026, 12, 1),
+            date(2026, 12, 1),
+            endpoints=("daily_steps",),
+        )
+        assert repo.get_db_status()["chunks"]["daily_steps"] == {"error": 1}
+
+        # discover_earliest_date finds and caches date
+        earliest = pipeline.discover_earliest_date(start_from=date(2026, 12, 10))
+        assert earliest <= date(2026, 12, 10)
+        assert repo.get_meta("earliest_date") == earliest.isoformat()
