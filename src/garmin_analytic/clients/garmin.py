@@ -17,7 +17,7 @@ from garmin_personal_api import (
 )
 from garmin_personal_api.errors import GarminPersonalApiError, HttpError
 
-from ..errors import AuthError, FitExtractionError, GarminHttpError
+from ..errors import AuthError, FitExtractionError, GarminHttpError, GarminNetworkError
 from .protocol import JsonValue
 
 logger = logging.getLogger(__name__)
@@ -176,7 +176,9 @@ class ResilientGarminClient:
                 raise self._to_http_error(exc) from None
             except requests.RequestException as exc:
                 if attempt + 1 >= self._max_attempts:
-                    raise
+                    raise GarminNetworkError(
+                        f"Garmin API network error ({type(exc).__name__})."
+                    ) from None
                 delay = min(
                     self._max_backoff_sec,
                     self._base_backoff_sec * (2**attempt),

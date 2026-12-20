@@ -43,6 +43,8 @@ testpaths = ["tests"]
 [tool.pyright]
 include = ["src", "tests"]
 exclude = [".venv", "build", "dist"]
+venvPath = "."
+venv = ".venv"
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 reportMissingTypeStubs = false

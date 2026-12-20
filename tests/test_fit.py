@@ -130,8 +130,32 @@ def test_extract_rejects_member_count_and_disallowed_suffix(tmp_path: Path) -> N
     with pytest.raises(FitExtractionError, match="too many entries"):
         extract_activity_file(_make_zip(too_many), 10, tmp_path / "fit")
 
-    with pytest.raises(FitExtractionError, match="Disallowed file extension"):
+    with pytest.raises(FitExtractionError, match="No allowed activity file"):
         extract_activity_file(_make_zip({"run.exe": b"MZ"}), 11, tmp_path / "fit")
+
+    # Non-activity manifest preceding valid .gpx still extracts the .gpx cleanly
+    mixed_zip = _make_zip({"manifest.json": b"{}", "track.gpx": b"<gpx/>"})
+    out_gpx = extract_activity_file(mixed_zip, 12, tmp_path / "fit")
+    assert out_gpx == tmp_path / "fit" / "12.gpx"
+    assert out_gpx.read_bytes() == b"<gpx/>"
+
+    # Raw .FIT validates max_uncompressed_bytes consistently
+    with pytest.raises(ValueError, match="max_uncompressed_bytes"):
+        extract_activity_file(fit_bytes, 13, tmp_path / "fit", max_uncompressed_bytes=0)
+
+    # sync_fit_files reuses existing non-.fit allowed file (.gpx) on disk
+    cfg = _settings(tmp_path)
+    cfg.fit_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.fit_dir / "12.gpx").write_bytes(b"<gpx/>")
+    client = FakeGarminClient(
+        download_activity_fn=lambda _aid: (_ for _ in ()).throw(AssertionError("should reuse"))
+    )
+    with GarminRepository(cfg.db_path) as repo:
+        repo.init_schema()
+        repo.upsert_rows("activities", "activity_id", [{"activity_id": 12, "raw_json": "{}"}])
+        repo.commit()
+        res = IngestionPipeline(client, repo, cfg).sync_fit_files()
+        assert res.reused_existing == 1
 
     bad_fit = tmp_path / "bad.fit"
     bad_fit.write_bytes(b"not a real fit")

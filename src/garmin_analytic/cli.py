@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from datetime import date
 from typing import Any
 
@@ -151,6 +151,9 @@ def _cmd_sync(
     client_factory: ClientFactory | None,
 ) -> int:
     end_date = args.end_date or date.today()
+    if args.start_date is not None and args.recent_days is not None:
+        console.print("[red]Error: cannot use --start-date and --recent-days together.[/red]")
+        return 2
     if args.start_date is not None and args.start_date > end_date:
         console.print("[red]Error: --start-date cannot be after --end-date.[/red]")
         return 2
@@ -234,17 +237,16 @@ def main(
 
     try:
         active_settings = _resolve_settings(args, settings)
-        with nullcontext():
-            if args.command == "probe":
-                return _cmd_probe(active_settings, active_console, client_factory)
-            if args.command == "sync":
-                return _cmd_sync(args, active_settings, active_console, client_factory)
-            if args.command == "status":
-                return _cmd_status(active_settings, active_console)
-            if args.command == "rebuild":
-                return _cmd_rebuild(active_settings, active_console)
-            if args.command == "summary":
-                return _cmd_summary(args, active_settings, active_console)
+        if args.command == "probe":
+            return _cmd_probe(active_settings, active_console, client_factory)
+        if args.command == "sync":
+            return _cmd_sync(args, active_settings, active_console, client_factory)
+        if args.command == "status":
+            return _cmd_status(active_settings, active_console)
+        if args.command == "rebuild":
+            return _cmd_rebuild(active_settings, active_console)
+        if args.command == "summary":
+            return _cmd_summary(args, active_settings, active_console)
     except AuthError as exc:
         active_console.print(f"[red]Authentication error: {exc}[/red]")
         return 1

@@ -12,6 +12,7 @@ from typing import Any
 
 import pandas as pd
 
+from ..errors import StorageError
 from .schema import ANALYTICAL_TABLES, DATE_TABLE_EXPRESSIONS, TABLE_COLUMNS, migrate_schema
 
 
@@ -50,10 +51,17 @@ class GarminRepository:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA foreign_keys=ON;")
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+        except sqlite3.Error as exc:
+            if conn is not None:
+                conn.close()
+            raise StorageError(f"Failed to open SQLite database {db_path}: {exc}") from exc
+        self._conn = conn
 
     def __enter__(self) -> GarminRepository:
         return self
@@ -193,6 +201,12 @@ class GarminRepository:
         row_list = list(rows)
         if not row_list:
             return 0
+
+        for row in row_list:
+            if row.get(pk_col) is None:
+                raise ValueError(
+                    f"Missing primary key column '{pk_col}' in row for table '{table}'"
+                )
 
         # Validate every key across all rows and preserve the union of columns.
         columns = list(dict.fromkeys(key for row in row_list for key in row))

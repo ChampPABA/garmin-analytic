@@ -185,12 +185,13 @@ def test_keyboard_interrupt_preserves_committed_chunks(tmp_path: Path) -> None:
 
 
 def test_empty_endpoints_profile_discover_and_network_error(tmp_path: Path) -> None:
-    import requests
+    from garmin_analytic.errors import GarminNetworkError
+    from garmin_analytic.ingest import SyncOptions
 
     cfg = _settings(tmp_path)
 
     def _net_fail(_s: str | date, _e: str | date) -> Any:
-        raise requests.ConnectionError("offline")
+        raise GarminNetworkError("Garmin API network error (ConnectionError).")
 
     def _summary(s: str | date, _e: str | date) -> dict[str, Any]:
         return {
@@ -198,6 +199,11 @@ def test_empty_endpoints_profile_discover_and_network_error(tmp_path: Path) -> N
                 {"calendarDate": str(s), "movement": {"steps": {"value": 5000}}},
             ]
         }
+
+    with pytest.raises(ValueError, match="limit_fit"):
+        SyncOptions(limit_fit=-1)
+    with pytest.raises(ValueError, match="recent_days"):
+        SyncOptions(recent_days=0)
 
     client = FakeGarminClient(daily_steps_fn=_net_fail, daily_summaries_fn=_summary)
     with GarminRepository(cfg.db_path) as repo:
@@ -208,7 +214,7 @@ def test_empty_endpoints_profile_discover_and_network_error(tmp_path: Path) -> N
         assert pipeline.sync_health(date(2026, 12, 1), date(2026, 12, 2), endpoints=()) == {}
         pipeline.sync_profile()
 
-        # RequestException records chunk error instead of aborting
+        # GarminNetworkError records chunk error instead of aborting
         pipeline.sync_health(
             date(2026, 12, 1),
             date(2026, 12, 1),
@@ -216,7 +222,13 @@ def test_empty_endpoints_profile_discover_and_network_error(tmp_path: Path) -> N
         )
         assert repo.get_db_status()["chunks"]["daily_steps"] == {"error": 1}
 
-        # discover_earliest_date finds and caches date
+        # Aborted earliest-date probe must NOT cache fallback earliest_date
+        aborted_client = FakeGarminClient(daily_summaries_fn=_net_fail)
+        aborted_pipeline = IngestionPipeline(aborted_client, repo, cfg)
+        aborted_pipeline.discover_earliest_date(start_from=date(2026, 12, 10))
+        assert repo.get_meta("earliest_date") is None
+
+        # Successful discover_earliest_date finds and caches date
         earliest = pipeline.discover_earliest_date(start_from=date(2026, 12, 10))
         assert earliest <= date(2026, 12, 10)
         assert repo.get_meta("earliest_date") == earliest.isoformat()

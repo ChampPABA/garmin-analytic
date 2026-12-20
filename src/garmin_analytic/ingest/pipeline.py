@@ -6,9 +6,9 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
-import requests
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -21,11 +21,11 @@ from rich.progress import (
 
 from ..clients.protocol import GarminApiProtocol, JsonValue
 from ..config import Settings
-from ..errors import FitExtractionError, GarminHttpError
+from ..errors import FitExtractionError, GarminHttpError, GarminNetworkError
 from ..storage.normalizers import normalize_and_upsert, normalize_daily_summaries
 from ..storage.repository import ActivityFitCandidate, GarminRepository, utc_now_iso
 from .chunking import HEALTH_ENDPOINT_SPECS, HEALTH_ENDPOINTS, iter_date_chunks
-from .fit import extract_activity_file
+from .fit import ALLOWED_ACTIVITY_SUFFIXES, extract_activity_file
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,12 @@ class SyncOptions:
     limit_fit: int | None = None
     retry_failed_fit: bool = False
     endpoints: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.limit_fit is not None and self.limit_fit < 0:
+            raise ValueError("limit_fit must be >= 0")
+        if self.recent_days is not None and self.recent_days < 1:
+            raise ValueError("recent_days must be >= 1")
 
 
 @dataclass(frozen=True)
@@ -119,6 +125,8 @@ class IngestionPipeline:
                 self._repo.save_profile_snapshot(kind, fn())
             except GarminHttpError as exc:
                 logger.warning("Skipping profile snapshot %s (HTTP %s)", kind, exc.status_code)
+            except GarminNetworkError as exc:
+                logger.warning("Skipping profile snapshot %s (%s)", kind, exc)
         self._repo.commit()
 
     def sync_activities(self, *, full: bool = False, page_size: int = 100) -> ActivitySyncResult:
@@ -194,6 +202,7 @@ class IngestionPipeline:
         earliest_found: date | None = earliest_act_date
         empty_days_streak = 0
         max_empty_days = 730
+        aborted_on_error = False
 
         while cursor_end >= floor_date:
             cursor_start = max(floor_date, cursor_end - timedelta(days=window_days - 1))
@@ -206,6 +215,16 @@ class IngestionPipeline:
                     cursor_end,
                     exc.status_code,
                 )
+                aborted_on_error = True
+                break
+            except GarminNetworkError as exc:
+                logger.warning(
+                    "Earliest-date probe failed for %s..%s (%s); stopping probe",
+                    cursor_start,
+                    cursor_end,
+                    exc,
+                )
+                aborted_on_error = True
                 break
 
             rows = normalize_daily_summaries(payload)
@@ -237,8 +256,9 @@ class IngestionPipeline:
             cursor_end = cursor_start - timedelta(days=1)
 
         resolved = earliest_found or (today - timedelta(days=365))
-        self._repo.set_meta("earliest_date", resolved.isoformat())
-        self._repo.commit()
+        if not aborted_on_error:
+            self._repo.set_meta("earliest_date", resolved.isoformat())
+            self._repo.commit()
         return resolved
 
     def _endpoint_fetcher(self, endpoint: str) -> Callable[[date, date], JsonValue]:
@@ -308,16 +328,10 @@ class IngestionPipeline:
                 self._repo.commit()
                 logger.warning("Chunk %s %s..%s failed: HTTP %s", ep, s_iso, e_iso, exc.status_code)
                 return 0
-            except requests.RequestException as exc:
-                self._repo.record_chunk(ep, s_iso, e_iso, "error", error=type(exc).__name__)
+            except GarminNetworkError as exc:
+                self._repo.record_chunk(ep, s_iso, e_iso, "error", error=str(exc))
                 self._repo.commit()
-                logger.warning(
-                    "Chunk %s %s..%s failed: %s",
-                    ep,
-                    s_iso,
-                    e_iso,
-                    type(exc).__name__,
-                )
+                logger.warning("Chunk %s %s..%s failed: %s", ep, s_iso, e_iso, exc)
                 return 0
 
         if self._console is None:
@@ -364,15 +378,23 @@ class IngestionPipeline:
         unavailable = 0
         failed = 0
 
+        def _find_existing_activity_file(activity_id: int) -> Path | None:
+            ordered = (".fit",) + tuple(s for s in sorted(ALLOWED_ACTIVITY_SUFFIXES) if s != ".fit")
+            for suffix in ordered:
+                candidate = fit_dir / f"{activity_id}{suffix}"
+                if candidate.exists() and candidate.stat().st_size > 0:
+                    return candidate
+            return None
+
         def _handle_one(item: ActivityFitCandidate) -> None:
             nonlocal downloaded, reused_existing, unavailable, failed
             activity_id = item.activity_id
-            existing_fit = fit_dir / f"{activity_id}.fit"
-            if existing_fit.exists() and existing_fit.stat().st_size > 0:
+            existing_file = _find_existing_activity_file(activity_id)
+            if existing_file is not None:
                 self._repo.update_activity_fit_status(
                     activity_id,
                     "downloaded",
-                    fit_path=str(existing_fit),
+                    fit_path=str(existing_file),
                 )
                 self._repo.commit()
                 reused_existing += 1
@@ -407,7 +429,7 @@ class IngestionPipeline:
                     self._repo.update_activity_fit_status(activity_id, "failed")
                     failed += 1
                 self._repo.commit()
-            except (FitExtractionError, requests.RequestException) as exc:
+            except (FitExtractionError, GarminNetworkError) as exc:
                 logger.warning("FIT extract/network failed for %s: %s", activity_id, exc)
                 self._repo.update_activity_fit_status(activity_id, "failed")
                 failed += 1

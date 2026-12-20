@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -28,8 +29,8 @@ class Settings:
     history_floor_date: date = date(2010, 1, 1)
 
     def __post_init__(self) -> None:
-        if self.request_delay_sec < 0:
-            raise ValueError("request_delay_sec must be >= 0")
+        if not math.isfinite(self.request_delay_sec) or self.request_delay_sec < 0:
+            raise ValueError("request_delay_sec must be a finite number >= 0")
         if self.chunk_days < 1:
             raise ValueError("chunk_days must be >= 1")
         if self.recent_refresh_days < 0:

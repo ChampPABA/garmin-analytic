@@ -262,8 +262,10 @@ def generate_overview_charts(repo: GarminRepository, reports_dir: Path) -> list[
 
         fig.tight_layout(rect=(0, 0, 1, 0.96))
         health_path = reports_dir / "health_trends.png"
-        fig.savefig(health_path, dpi=150)
-        plt.close(fig)
+        try:
+            fig.savefig(health_path, dpi=150)
+        finally:
+            plt.close(fig)
         generated.append(health_path)
 
     activities = repo.read_table_df("activities")
@@ -290,8 +292,10 @@ def generate_overview_charts(repo: GarminRepository, reports_dir: Path) -> list[
 
         fig.tight_layout(rect=(0, 0, 1, 0.94))
         act_path = reports_dir / "activities_monthly.png"
-        fig.savefig(act_path, dpi=150)
-        plt.close(fig)
+        try:
+            fig.savefig(act_path, dpi=150)
+        finally:
+            plt.close(fig)
         generated.append(act_path)
 
     return generated

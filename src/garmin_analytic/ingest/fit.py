@@ -93,6 +93,8 @@ def extract_activity_file(
     max_uncompressed_bytes: int = DEFAULT_MAX_FIT_BYTES,
 ) -> Path:
     """Extract a downloaded Garmin activity payload safely into ``fit_dir``."""
+    if max_uncompressed_bytes < 1:
+        raise ValueError("max_uncompressed_bytes must be >= 1")
     if not raw_bytes:
         raise FitExtractionError(f"Empty activity file bytes for activity {activity_id}")
 
@@ -112,13 +114,24 @@ def extract_activity_file(
                     )
 
                 validated = [(info, _validate_member_path(info.filename)) for info in members]
-                fit_candidates = [pair for pair in validated if pair[1].suffix.lower() == ".fit"]
-                chosen_info, chosen_path = fit_candidates[0] if fit_candidates else validated[0]
-                suffix = chosen_path.suffix.lower()
-                if suffix not in ALLOWED_ACTIVITY_SUFFIXES:
+                allowed_candidates = [
+                    pair
+                    for pair in validated
+                    if pair[1].suffix.lower() in ALLOWED_ACTIVITY_SUFFIXES
+                ]
+                if not allowed_candidates:
+                    allowed = ", ".join(sorted(ALLOWED_ACTIVITY_SUFFIXES))
                     raise FitExtractionError(
-                        f"Disallowed file extension {suffix!r} in activity {activity_id} archive."
+                        f"No allowed activity file ({allowed}) "
+                        f"found in activity {activity_id} archive."
                     )
+                fit_candidates = [
+                    pair for pair in allowed_candidates if pair[1].suffix.lower() == ".fit"
+                ]
+                chosen_info, chosen_path = (
+                    fit_candidates[0] if fit_candidates else allowed_candidates[0]
+                )
+                suffix = chosen_path.suffix.lower()
                 payload = _read_member_bounded(
                     archive,
                     chosen_info,

@@ -380,19 +380,24 @@ DATE_TABLE_EXPRESSIONS: tuple[tuple[str, str], ...] = (
 
 def migrate_schema(conn: sqlite3.Connection) -> int:
     """Apply idempotent schema migrations and return the active user_version."""
-    version_row = conn.execute("PRAGMA user_version").fetchone()
-    current_version = int(version_row[0]) if version_row is not None else 0
+    try:
+        version_row = conn.execute("PRAGMA user_version").fetchone()
+        current_version = int(version_row[0]) if version_row is not None else 0
 
-    if current_version > CURRENT_SCHEMA_VERSION:
-        raise StorageError(
-            f"Database schema version {current_version} is newer than supported "
-            f"version {CURRENT_SCHEMA_VERSION}."
-        )
+        if current_version > CURRENT_SCHEMA_VERSION:
+            raise StorageError(
+                f"Database schema version {current_version} is newer than supported "
+                f"version {CURRENT_SCHEMA_VERSION}."
+            )
 
-    if current_version < 1:
-        conn.executescript(SCHEMA_V1_SQL)
-        conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
-        conn.commit()
-        current_version = CURRENT_SCHEMA_VERSION
+        if current_version < 1:
+            conn.executescript(SCHEMA_V1_SQL)
+            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+            conn.commit()
+            current_version = CURRENT_SCHEMA_VERSION
 
-    return current_version
+        return current_version
+    except StorageError:
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"SQLite schema migration failed: {exc}") from exc

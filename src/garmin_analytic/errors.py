@@ -7,8 +7,11 @@ class GarminAnalyticError(Exception):
     """Base exception for all garmin-analytic errors."""
 
 
-class ConfigError(GarminAnalyticError):
-    """Raised when configuration values are invalid or missing."""
+class GarminNetworkError(GarminAnalyticError):
+    """Raised when network retries to the Garmin Personal API are exhausted.
+
+    Messages intentionally exclude request objects, auth headers, and secrets.
+    """
 
 
 class AuthError(GarminAnalyticError):

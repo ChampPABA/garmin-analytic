@@ -222,3 +222,24 @@ def test_token_exchange_error_has_no_secret_cause(monkeypatch: pytest.MonkeyPatc
     assert client.get_daily_steps("2026-01-01", "2026-01-01") == [
         {"calendarDate": "2026-01-01", "totalSteps": 100}
     ]
+
+    # Exhausted RequestException translates to GarminNetworkError with no __cause__
+    from garmin_analytic.errors import GarminNetworkError
+
+    api2.get_daily_steps.side_effect = requests.ConnectionError(f"auth {secret_key}")
+    with pytest.raises(GarminNetworkError) as net_exc:
+        client.get_daily_steps("2026-01-01", "2026-01-01")
+    assert net_exc.value.__cause__ is None
+    assert secret_key not in str(net_exc.value)
+
+
+def test_settings_rejects_non_finite_delay(tmp_path: Path) -> None:
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            Settings(
+                project_root=tmp_path,
+                db_path=tmp_path / "data" / "garmin.db",
+                fit_dir=tmp_path / "data" / "fit",
+                reports_dir=tmp_path / "reports",
+                request_delay_sec=bad,
+            )

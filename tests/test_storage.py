@@ -167,3 +167,11 @@ def test_storage_edge_cases_and_future_schema_version(tmp_path: Path) -> None:
 
         with pytest.raises(ValueError, match="limit"):
             repo.get_activities_for_fit(limit=-1)
+
+        with pytest.raises(ValueError, match="Missing primary key"):
+            repo.upsert_rows("daily_steps", "calendar_date", [{"total_steps": 100}])
+
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not a sqlite database")
+    with pytest.raises(StorageError):
+        GarminRepository(corrupt_db)
