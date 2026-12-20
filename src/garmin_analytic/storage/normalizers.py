@@ -1,13 +1,15 @@
-"""Normalize raw Garmin Personal API JSON payloads into SQLite rows."""
+"""Pure normalizers converting raw Garmin Personal API payloads into table rows."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections.abc import Callable
 from typing import Any
 
-from .db import dump_json, upsert_rows
+from .repository import GarminRepository, dump_json
+
+RowDict = dict[str, Any]
+NormalizerFn = Callable[[Any], list[RowDict]]
 
 
 def _get_nested(obj: Any, *keys: str) -> Any:
@@ -34,9 +36,9 @@ def _as_list(payload: Any, *wrapper_keys: str) -> list[dict[str, Any]]:
     return []
 
 
-def normalize_daily_summaries(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_summaries(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         cal_date = item.get("calendarDate")
         if not cal_date:
@@ -71,9 +73,9 @@ def normalize_daily_summaries(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_daily_steps(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_steps(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         cal_date = item.get("calendarDate")
         if not cal_date:
@@ -90,14 +92,15 @@ def normalize_daily_steps(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_daily_stress(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_stress(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         cal_date = item.get("calendarDate")
         if not cal_date:
             continue
-        values = item.get("values") if isinstance(item.get("values"), dict) else item
+        raw_values = item.get("values")
+        values: dict[str, Any] = raw_values if isinstance(raw_values, dict) else item
         rows.append(
             {
                 "calendar_date": str(cal_date),
@@ -112,11 +115,15 @@ def normalize_daily_stress(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_daily_sleep(payload: Any) -> list[dict[str, Any]]:
-    items = _as_list(payload, "dailySleepDTO", "data")
-    rows: list[dict[str, Any]] = []
+def normalize_daily_sleep(payload: Any) -> list[RowDict]:
+    if isinstance(payload, dict) and isinstance(payload.get("dailySleepDTO"), dict):
+        items = [payload]
+    else:
+        items = _as_list(payload, "dailySleepDTO", "data")
+    rows: list[RowDict] = []
     for item in items:
-        dto = item.get("dailySleepDTO") if isinstance(item.get("dailySleepDTO"), dict) else item
+        raw_dto = item.get("dailySleepDTO")
+        dto: dict[str, Any] = raw_dto if isinstance(raw_dto, dict) else item
         cal_date = dto.get("calendarDate")
         if not cal_date:
             continue
@@ -142,9 +149,9 @@ def normalize_daily_sleep(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_daily_hrv(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_hrv(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "hrvSummaries", "data")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         cal_date = item.get("calendarDate")
         if not cal_date:
@@ -165,9 +172,9 @@ def normalize_daily_hrv(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_daily_body_battery(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_body_battery(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         cal_date = item.get("date") or item.get("calendarDate")
         if not cal_date:
@@ -209,9 +216,9 @@ def normalize_daily_body_battery(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_daily_vo2_max(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_vo2_max(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data")
-    by_date: dict[str, dict[str, Any]] = {}
+    by_date: dict[str, RowDict] = {}
     for item in items:
         generic = item.get("generic") if isinstance(item.get("generic"), dict) else None
         running = item.get("running") if isinstance(item.get("running"), dict) else None
@@ -253,9 +260,9 @@ def normalize_daily_vo2_max(payload: Any) -> list[dict[str, Any]]:
     return list(by_date.values())
 
 
-def normalize_daily_hydration(payload: Any) -> list[dict[str, Any]]:
+def normalize_daily_hydration(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         cal_date = item.get("calendarDate")
         if not cal_date:
@@ -272,7 +279,7 @@ def normalize_daily_hydration(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_weight_measurements(payload: Any) -> list[dict[str, Any]]:
+def normalize_weight_measurements(payload: Any) -> list[RowDict]:
     entries: list[dict[str, Any]] = []
     if isinstance(payload, dict):
         if isinstance(payload.get("dateWeightList"), list):
@@ -288,7 +295,7 @@ def normalize_weight_measurements(payload: Any) -> list[dict[str, Any]]:
     elif isinstance(payload, list):
         entries.extend(w for w in payload if isinstance(w, dict))
 
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in entries:
         cal_date = item.get("calendarDate")
         if not cal_date:
@@ -314,9 +321,9 @@ def normalize_weight_measurements(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def normalize_activities(payload: Any) -> list[dict[str, Any]]:
+def normalize_activities(payload: Any) -> list[RowDict]:
     items = _as_list(payload, "data", "activities")
-    rows: list[dict[str, Any]] = []
+    rows: list[RowDict] = []
     for item in items:
         activity_id = item.get("activityId")
         if activity_id is None:
@@ -348,7 +355,7 @@ def normalize_activities(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-NORMALIZERS: dict[str, tuple[str, str, Callable[[Any], list[dict[str, Any]]], tuple[str, ...]]] = {
+NORMALIZERS: dict[str, tuple[str, str, NormalizerFn, tuple[str, ...]]] = {
     "daily_summaries": ("daily_summaries", "calendar_date", normalize_daily_summaries, ()),
     "daily_steps": ("daily_steps", "calendar_date", normalize_daily_steps, ()),
     "daily_stress": ("daily_stress", "calendar_date", normalize_daily_stress, ()),
@@ -377,28 +384,24 @@ NORMALIZERS: dict[str, tuple[str, str, Callable[[Any], list[dict[str, Any]]], tu
 }
 
 
-def normalize_and_upsert(conn: sqlite3.Connection, endpoint: str, payload: Any) -> int:
-    """Normalize a raw endpoint payload and upsert rows into SQLite."""
+def normalize_and_upsert(repo: GarminRepository, endpoint: str, payload: Any) -> int:
+    """Normalize a raw endpoint payload and upsert rows via the repository."""
     spec = NORMALIZERS.get(endpoint)
     if spec is None:
         return 0
     table, pk_col, fn, preserve_cols = spec
     rows = fn(payload)
-    return upsert_rows(conn, table, pk_col, rows, preserve_cols=preserve_cols)
+    return repo.upsert_rows(table, pk_col, rows, preserve_cols=preserve_cols)
 
 
-def rebuild_all_normalized(conn: sqlite3.Connection) -> dict[str, int]:
+def rebuild_all_normalized(repo: GarminRepository) -> dict[str, int]:
     """Re-normalize every stored raw_responses row into analytical tables."""
     counts: dict[str, int] = {}
-    rows = conn.execute(
-        "SELECT endpoint, payload_json FROM raw_responses ORDER BY fetched_at ASC"
-    ).fetchall()
-    for row in rows:
-        endpoint = str(row["endpoint"])
-        if endpoint not in NORMALIZERS:
+    for row in repo.iter_raw_responses():
+        if row.endpoint not in NORMALIZERS:
             continue
-        payload = json.loads(str(row["payload_json"]))
-        n = normalize_and_upsert(conn, endpoint, payload)
-        counts[endpoint] = counts.get(endpoint, 0) + n
-    conn.commit()
+        payload = json.loads(row.payload_json)
+        n = normalize_and_upsert(repo, row.endpoint, payload)
+        counts[row.endpoint] = counts.get(row.endpoint, 0) + n
+    repo.commit()
     return counts

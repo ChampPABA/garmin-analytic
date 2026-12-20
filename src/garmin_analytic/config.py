@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -16,7 +17,7 @@ def default_project_root() -> Path:
 
 @dataclass(frozen=True)
 class Settings:
-    """Runtime paths and sync defaults."""
+    """Runtime paths and validated sync defaults."""
 
     project_root: Path
     db_path: Path
@@ -26,6 +27,14 @@ class Settings:
     chunk_days: int = 28
     recent_refresh_days: int = 7
     history_floor_date: date = date(2010, 1, 1)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.request_delay_sec) or self.request_delay_sec < 0:
+            raise ValueError("request_delay_sec must be a finite number >= 0")
+        if self.chunk_days < 1:
+            raise ValueError("chunk_days must be >= 1")
+        if self.recent_refresh_days < 0:
+            raise ValueError("recent_refresh_days must be >= 0")
 
     def ensure_dirs(self) -> None:
         """Create local output directories if they do not exist."""
@@ -50,5 +59,5 @@ def load_settings(
         db_path=root / "data" / "garmin.db",
         fit_dir=root / "data" / "fit",
         reports_dir=root / "reports",
-        request_delay_sec=max(0.0, request_delay_sec),
+        request_delay_sec=request_delay_sec,
     )

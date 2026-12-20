@@ -1,26 +1,29 @@
-"""Command-line interface for garmin-analytic."""
+"""Thin command-line interface for garmin-analytic."""
 
 from __future__ import annotations
 
 import argparse
 import logging
-from datetime import date, timedelta
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from datetime import date
+from typing import Any
 
 from rich.console import Console
 from rich.table import Table
 
-from .analysis import generate_overview_charts, print_summary
-from .api import ResilientGarminClient
-from .config import load_settings
-from .db import connect_db, get_db_status, init_db
-from .normalize import rebuild_all_normalized
-from .sync import (
-    discover_earliest_date,
-    sync_activities,
-    sync_fit_files,
-    sync_health,
-    sync_profile,
-)
+from .analytics import generate_overview_charts, print_summary
+from .clients import GarminApiProtocol, ResilientGarminClient
+from .config import Settings, load_settings
+from .errors import AuthError, GarminAnalyticError
+from .ingest import IngestionPipeline, SyncOptions
+from .storage import GarminRepository, rebuild_all_normalized
+
+ClientFactory = Callable[[Settings], AbstractContextManager[GarminApiProtocol]]
+
+
+def _default_client_factory(settings: Settings) -> AbstractContextManager[GarminApiProtocol]:
+    return ResilientGarminClient(request_delay_sec=settings.request_delay_sec)
 
 
 def _parse_date(value: str) -> date:
@@ -66,8 +69,8 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_status(conn, console: Console) -> None:
-    info = get_db_status(conn)
+def _print_status(repo: GarminRepository, console: Console) -> None:
+    info: dict[str, Any] = repo.get_db_status()
 
     table = Table(title="SQLite Database Status")
     table.add_column("Table", style="cyan")
@@ -85,6 +88,7 @@ def _print_status(conn, console: Console) -> None:
     console.print(table)
 
     console.print(
+        f"schema_version: [bold]{info['schema_version']}[/bold] | "
         f"raw_responses: [bold]{info['raw_responses']:,}[/bold] | "
         f"earliest_date_meta: [bold]{info['earliest_date_meta'] or '-'}[/bold] | "
         f"last_sync_at: [bold]{info['last_sync_at'] or '-'}[/bold]"
@@ -104,12 +108,30 @@ def _print_status(conn, console: Console) -> None:
         console.print(chunk_table)
 
 
-def _cmd_probe(args: argparse.Namespace, console: Console) -> int:
-    settings = load_settings(request_delay_sec=args.delay)
+def _resolve_settings(args: argparse.Namespace, injected: Settings | None) -> Settings:
+    if injected is not None:
+        return injected
+    delay = float(getattr(args, "delay", 0.25))
+    return load_settings(request_delay_sec=delay)
+
+
+def _open_client(
+    settings: Settings,
+    client_factory: ClientFactory | None,
+) -> AbstractContextManager[GarminApiProtocol]:
+    factory = client_factory or _default_client_factory
+    return factory(settings)
+
+
+def _cmd_probe(
+    settings: Settings,
+    console: Console,
+    client_factory: ClientFactory | None,
+) -> int:
     settings.ensure_dirs()
-    with connect_db(settings.db_path) as conn:
-        init_db(conn)
-        with ResilientGarminClient(request_delay_sec=settings.request_delay_sec) as client:
+    with GarminRepository(settings.db_path) as repo:
+        repo.init_schema()
+        with _open_client(settings, client_factory) as client:
             profile = client.get_user_profile_settings()
             recent_acts = client.search_activities(start=0, limit=5)
             recent_count = len(recent_acts) if isinstance(recent_acts, list) else 0
@@ -118,113 +140,76 @@ def _cmd_probe(args: argparse.Namespace, console: Console) -> int:
             console.print(
                 f"Profile keys: {len(profile_keys)} | Recent activities probe: {recent_count}"
             )
-        _print_status(conn, console)
+        _print_status(repo, console)
     return 0
 
 
-def _cmd_sync(args: argparse.Namespace, console: Console) -> int:
-    settings = load_settings(request_delay_sec=args.delay)
+def _cmd_sync(
+    args: argparse.Namespace,
+    settings: Settings,
+    console: Console,
+    client_factory: ClientFactory | None,
+) -> int:
+    end_date = args.end_date or date.today()
+    if args.start_date is not None and args.recent_days is not None:
+        console.print("[red]Error: cannot use --start-date and --recent-days together.[/red]")
+        return 2
+    if args.start_date is not None and args.start_date > end_date:
+        console.print("[red]Error: --start-date cannot be after --end-date.[/red]")
+        return 2
+    if args.limit_fit is not None and args.limit_fit < 0:
+        console.print("[red]Error: --limit-fit must be >= 0.[/red]")
+        return 2
+    if args.recent_days is not None and args.recent_days < 1:
+        console.print("[red]Error: --recent-days must be >= 1.[/red]")
+        return 2
+
     settings.ensure_dirs()
+    options = SyncOptions(
+        start_date=args.start_date,
+        end_date=end_date,
+        recent_days=args.recent_days,
+        full=bool(args.full),
+        force=bool(args.force),
+        skip_health=bool(args.skip_health or args.fit_only),
+        skip_activities=bool(args.skip_activities or args.fit_only),
+        skip_fit=bool(args.skip_fit),
+        limit_fit=args.limit_fit,
+        retry_failed_fit=bool(args.retry_failed_fit),
+    )
 
-    skip_health = bool(args.skip_health or args.fit_only)
-    skip_activities = bool(args.skip_activities or args.fit_only)
-    skip_fit = bool(args.skip_fit)
-
-    today = date.today()
-    end_date = args.end_date or today
-
-    with connect_db(settings.db_path) as conn:
-        init_db(conn)
-        with ResilientGarminClient(request_delay_sec=settings.request_delay_sec) as client:
-            if not skip_health or not skip_activities:
-                sync_profile(client, conn)
-
-            if not skip_activities:
-                console.rule("Activities")
-                act_res = sync_activities(
-                    client,
-                    conn,
-                    full=bool(args.full),
-                    console=console,
-                )
-                console.print(
-                    f"Activities fetched={act_res.fetched:,} new={act_res.newly_inserted:,} "
-                    f"earliest={act_res.earliest_activity_date or '-'}"
-                )
-
-            if not skip_health:
-                console.rule("Health Data")
-                if args.start_date is not None:
-                    start_date = args.start_date
-                elif args.recent_days is not None:
-                    start_date = end_date - timedelta(days=max(0, args.recent_days - 1))
-                else:
-                    start_date = discover_earliest_date(
-                        client,
-                        conn,
-                        floor_date=settings.history_floor_date,
-                        force_rediscover=bool(args.full),
-                        console=console,
-                    )
-                console.print(f"Health sync range: [bold]{start_date} .. {end_date}[/bold]")
-                totals = sync_health(
-                    client,
-                    conn,
-                    start_date,
-                    end_date,
-                    chunk_days=settings.chunk_days,
-                    recent_refresh_days=settings.recent_refresh_days,
-                    force=bool(args.force),
-                    console=console,
-                )
-                summary_str = ", ".join(f"{ep}={n}" for ep, n in totals.items())
-                console.print(f"Health rows upserted: {summary_str}")
-
-            if not skip_fit:
-                console.rule(".FIT Downloads")
-                fit_res = sync_fit_files(
-                    client,
-                    conn,
-                    settings.fit_dir,
-                    limit=args.limit_fit,
-                    retry_failed=bool(args.retry_failed_fit),
-                    console=console,
-                )
-                console.print(
-                    f".FIT downloaded={fit_res.downloaded} reused={fit_res.reused_existing} "
-                    f"unavailable={fit_res.unavailable} failed={fit_res.failed}"
-                )
-
+    with GarminRepository(settings.db_path) as repo:
+        repo.init_schema()
+        with _open_client(settings, client_factory) as client:
+            pipeline = IngestionPipeline(client, repo, settings, console=console)
+            pipeline.run(options)
     return 0
 
 
-def _cmd_status(console: Console) -> int:
-    settings = load_settings()
+def _cmd_status(settings: Settings, console: Console) -> int:
     settings.ensure_dirs()
-    with connect_db(settings.db_path) as conn:
-        init_db(conn)
-        _print_status(conn, console)
+    with GarminRepository(settings.db_path) as repo:
+        repo.init_schema()
+        _print_status(repo, console)
     return 0
 
 
-def _cmd_rebuild(console: Console) -> int:
-    settings = load_settings()
+def _cmd_rebuild(settings: Settings, console: Console) -> int:
     settings.ensure_dirs()
-    with connect_db(settings.db_path) as conn:
-        init_db(conn)
-        counts = rebuild_all_normalized(conn)
+    with GarminRepository(settings.db_path) as repo:
+        repo.init_schema()
+        counts = rebuild_all_normalized(repo)
     console.print("Rebuild complete:", counts)
     return 0
 
 
-def _cmd_summary(args: argparse.Namespace, console: Console) -> int:
-    settings = load_settings()
+def _cmd_summary(args: argparse.Namespace, settings: Settings, console: Console) -> int:
     settings.ensure_dirs()
-    with connect_db(settings.db_path) as conn:
-        init_db(conn)
-        print_summary(conn, console)
+    with GarminRepository(settings.db_path) as repo:
+        repo.init_schema()
+        print_summary(repo, console)
         if args.charts:
-            paths = generate_overview_charts(conn, settings.reports_dir)
+            paths = generate_overview_charts(repo, settings.reports_dir)
             if paths:
                 console.print("Charts saved:")
                 for p in paths:
@@ -234,7 +219,13 @@ def _cmd_summary(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    settings: Settings | None = None,
+    client_factory: ClientFactory | None = None,
+    console: Console | None = None,
+) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -242,18 +233,35 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
-    console = Console()
+    active_console = console or Console()
 
-    if args.command == "probe":
-        return _cmd_probe(args, console)
-    if args.command == "sync":
-        return _cmd_sync(args, console)
-    if args.command == "status":
-        return _cmd_status(console)
-    if args.command == "rebuild":
-        return _cmd_rebuild(console)
-    if args.command == "summary":
-        return _cmd_summary(args, console)
+    try:
+        active_settings = _resolve_settings(args, settings)
+        if args.command == "probe":
+            return _cmd_probe(active_settings, active_console, client_factory)
+        if args.command == "sync":
+            return _cmd_sync(args, active_settings, active_console, client_factory)
+        if args.command == "status":
+            return _cmd_status(active_settings, active_console)
+        if args.command == "rebuild":
+            return _cmd_rebuild(active_settings, active_console)
+        if args.command == "summary":
+            return _cmd_summary(args, active_settings, active_console)
+    except AuthError as exc:
+        active_console.print(f"[red]Authentication error: {exc}[/red]")
+        return 1
+    except GarminAnalyticError as exc:
+        active_console.print(f"[red]Error: {exc}[/red]")
+        return 1
+    except ValueError as exc:
+        active_console.print(f"[red]Invalid input: {exc}[/red]")
+        return 2
+    except KeyboardInterrupt:
+        active_console.print(
+            "\n[yellow]Interrupted. Completed chunks and .FIT files are safely saved; "
+            "re-run the same command to resume.[/yellow]"
+        )
+        return 130
 
     parser.error(f"Unknown command: {args.command}")
     return 2
