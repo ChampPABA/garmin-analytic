@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from garmin_analytic.storage import (
+    CURRENT_SCHEMA_VERSION,
+    NORMALIZERS,
+    GarminRepository,
+    normalize_and_upsert,
+    rebuild_all_normalized,
+)
+from garmin_analytic.storage.schema import SCHEMA_V1_SQL
+
+
+def test_schema_migration_idempotent_on_existing_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "garmin.db"
+    # Create a pre-existing v0 database shaped like main
+    raw_conn = sqlite3.connect(db_path)
+    raw_conn.executescript(SCHEMA_V1_SQL)
+    raw_conn.execute(
+        "INSERT INTO daily_steps (calendar_date, total_steps, raw_json, updated_at) "
+        "VALUES ('2026-12-01', 8888, '{}', '2026-12-01T00:00:00+00:00')"
+    )
+    raw_conn.execute("PRAGMA user_version = 0")
+    raw_conn.commit()
+    raw_conn.close()
+
+    with GarminRepository(db_path) as repo:
+        assert repo.init_schema() == CURRENT_SCHEMA_VERSION
+        assert repo.init_schema() == CURRENT_SCHEMA_VERSION
+        assert repo.schema_version() == 1
+        df = repo.read_table_df("daily_steps")
+        assert len(df) == 1
+        assert int(df.iloc[0]["total_steps"]) == 8888
+
+
+def test_disallowed_table_and_column_rejected(tmp_path: Path) -> None:
+    with GarminRepository(tmp_path / "garmin.db") as repo:
+        repo.init_schema()
+        with pytest.raises(ValueError, match="Disallowed table"):
+            repo.upsert_rows("sqlite_master", "name", [{"name": "x"}])
+
+        with pytest.raises(ValueError, match="Disallowed column"):
+            repo.upsert_rows(
+                "daily_steps",
+                "calendar_date",
+                [{"calendar_date": "2026-12-01", "injected; DROP TABLE daily_steps": 1}],
+            )
+
+        with pytest.raises(ValueError, match="Disallowed table"):
+            repo.read_table_df("sync_meta; DROP TABLE activities")
+
+
+def test_activity_upsert_preserves_fit_metadata(
+    tmp_path: Path,
+    sample_payloads: dict[str, Any],
+) -> None:
+    with GarminRepository(tmp_path / "garmin.db") as repo:
+        repo.init_schema()
+        for ep, data in sample_payloads.items():
+            assert normalize_and_upsert(repo, ep, data) == 1
+
+        repo.update_activity_fit_status(555001, "downloaded", fit_path="/tmp/555001.fit")
+        repo.commit()
+
+        # Re-upsert activity; FIT metadata must remain untouched
+        normalize_and_upsert(repo, "activities", sample_payloads["activities"])
+        repo.commit()
+
+        df = repo.read_table_df("activities")
+        assert df.iloc[0]["fit_status"] == "downloaded"
+        assert df.iloc[0]["fit_path"] == "/tmp/555001.fit"
+        assert pd_notna(df.iloc[0]["fit_downloaded_at"])
+
+        bb = repo.read_table_df("daily_body_battery")
+        assert (
+            int(bb.iloc[0]["highest"]),
+            int(bb.iloc[0]["lowest"]),
+            int(bb.iloc[0]["start_level"]),
+            int(bb.iloc[0]["end_level"]),
+        ) == (92, 24, 35, 40)
+
+
+def pd_notna(val: object) -> bool:
+    return val is not None and val == val
+
+
+def test_normalizers_handle_empty_and_none_payloads() -> None:
+    for ep, (_table, _pk, fn, _preserve) in NORMALIZERS.items():
+        assert fn(None) == [], f"{ep} should return [] for None"
+        assert fn([]) == [], f"{ep} should return [] for []"
+        assert fn({}) == [], f"{ep} should return [] for {{}}"
+        assert fn({"bad": "shape"}) == [], f"{ep} should return [] for malformed dict"
+        assert fn(["not-a-dict"]) == [], f"{ep} should return [] for malformed list"
+
+
+def test_rebuild_reconstructs_normalized_tables(
+    tmp_path: Path,
+    sample_payloads: dict[str, Any],
+) -> None:
+    with GarminRepository(tmp_path / "garmin.db") as repo:
+        repo.init_schema()
+        repo.save_raw_response(
+            "daily_steps",
+            "2026-12-01",
+            "2026-12-01",
+            sample_payloads["daily_steps"],
+        )
+        repo.commit()
+        assert len(repo.read_table_df("daily_steps")) == 0
+
+        counts = rebuild_all_normalized(repo)
+        assert counts["daily_steps"] == 1
+        df = repo.read_table_df("daily_steps")
+        assert int(df.iloc[0]["total_steps"]) == 9500
